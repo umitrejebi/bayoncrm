@@ -789,14 +789,15 @@ async function cloudRead(){
  if(!data.data || !Array.isArray(data.data.students) || !Array.isArray(data.data.courses))throw Error('Cloud CRM data is missing. Your existing Chrome data is untouched.');
  return data;
 }
-async function cloudIdentity(){
- const {data:{user},error}=await sb.auth.getUser();if(error||!user)throw Error('Please sign in.');
+async function cloudIdentity(authenticatedUser){
+ let user=authenticatedUser;
+ if(!user){const result=await sb.auth.getUser();if(result.error||!result.data.user)throw Error('Please sign in.');user=result.data.user;}
  const {data:staff,error:staffErr}=await sb.from('bayon_staff').select('role').eq('user_id',user.id).single();
  if(staffErr||!staff)throw Error('This account is not authorized for Bayon CRM.');
  return {id:'sb_'+user.id,fullName:user.email,username:user.email,role:staff.role==='ceo'?'super':staff.role==='teacher'?'teacher':'admin'};
 }
-async function cloudEnter(){
- const who=await cloudIdentity();
+async function cloudEnter(authenticatedUser){
+ const who=await cloudIdentity(authenticatedUser);
  if(who.role==='teacher'){await teacherEnter(who);return;}
  const row=await cloudRead();
  cloudVersion=row.version;
@@ -820,7 +821,9 @@ async function manualCloudRefresh(){
  const button=document.getElementById('safeRefreshBtn');
  if(button)button.disabled=true;
  try{
+  const refreshingUser=state.user;
   const row=await cloudRead();
+  if(state.user!==refreshingUser||logoutInProgress)return;
   if(row.version!==cloudVersion){
    const who=state.user, page=state.page, opened=state.openStudent;
    DATA={...row.data,admins:[who]};cloudVersion=row.version;
@@ -833,10 +836,11 @@ async function manualCloudRefresh(){
  finally{const btn=document.getElementById('safeRefreshBtn');if(btn)btn.disabled=false;}
 }
 async function cloudPoll(){
- if(!state.user||cloudPending||cloudDirty||cloudBlocked)return;
+ if(!state.user||logoutInProgress||cloudPending||cloudDirty||cloudBlocked)return;
+ const pollingUser=state.user;
  try{
   const row=await cloudRead();
-  if(row.version===cloudVersion||cloudPending||cloudDirty||document.activeElement?.classList.contains('gb-cell'))return;
+  if(state.user!==pollingUser||logoutInProgress||row.version===cloudVersion||cloudPending||cloudDirty||document.activeElement?.classList.contains('gb-cell'))return;
   const who=state.user;DATA={...row.data,admins:[who]};cloudVersion=row.version;
   cloudSavedSnapshot=JSON.stringify(safeCloudData());
   renderApp();cloudBanner('☁ Updated from Supabase');
@@ -1332,6 +1336,7 @@ function toast(msg, type){
 
 /* ---------------- auth ---------------- */
 async function doLogin(){
+ if(logoutInProgress||document.getElementById('btnLogin').disabled)return;
  const email=document.getElementById('inUsername').value.trim();
  const password=document.getElementById('inPassword').value;
  const err=document.getElementById('loginError');
@@ -1340,21 +1345,29 @@ async function doLogin(){
  try{
   // Reuse an existing authenticated session only after the user presses Login.
   // Otherwise authenticate with the supplied email and password.
-  const {data:{session}}=await sb.auth.getSession();
-  if(!session || password || (email && email.toLowerCase() !== (session.user?.email||'').toLowerCase())){
-   const {error}=await sb.auth.signInWithPassword({email,password});
+  let authenticatedUser;
+  let session;
+  if(!password){const result=await sb.auth.getSession();session=result.data.session;}
+  if(!session || (email && email.toLowerCase() !== (session.user?.email||'').toLowerCase())){
+   const {data,error}=await sb.auth.signInWithPassword({email,password});
    if(error)throw error;
+   authenticatedUser=data.user;
   }
-  await cloudEnter();
+  await cloudEnter(authenticatedUser);
   document.getElementById('inPassword').value='';
  }catch(e){console.error(e);err.style.display='block';err.textContent='Cloud login: '+e.message;}
  finally{btn.disabled=false;}
 }
+let logoutInProgress=false;
 async function doLogout(){
- if(cloudPending||cloudDirty){alert('Please wait for cloud saving to finish.');return;}
+ if(logoutInProgress)return;
+ if(cloudPending||cloudDirty||cloudBlocked){alert('Please wait for cloud saving to finish.');return;}
  toggleMobileSidebar(true);
  if(cloudSyncTimer)clearInterval(cloudSyncTimer);
- await sb.auth.signOut();ceoTeaching=false;teacherList=[];teacherListReady=false;state.user=null;DATA=null;cloudVersion=null;
+ logoutInProgress=true;
+ const loginButton=document.getElementById('btnLogin');loginButton.disabled=true;showLogin();
+ try{const {error}=await sb.auth.signOut({scope:'local'});if(error)throw error;}catch(e){alert('Cloud logout: '+e.message);showApp();if(state.user&&state.user.role!=='teacher')cloudSyncTimer=setInterval(cloudPoll,12000);return;}finally{logoutInProgress=false;loginButton.disabled=false;}
+ ceoTeaching=false;teacherList=[];teacherListReady=false;state.user=null;DATA=null;cloudVersion=null;
  document.getElementById('inPassword').value='';showLogin();
  const banner=document.getElementById('bayon-cloud-banner');if(banner)banner.remove();
 }
