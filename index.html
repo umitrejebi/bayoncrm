@@ -1663,7 +1663,7 @@ function renderDashboard(){
         ${card(labels.income,fmtMoney(revenue+materialRevenue),'accent')}
         ${card(labels.expense,fmtMoney(expenses))}
         ${card(labels.net,fmtMoney(revenue+materialRevenue-expenses))}
-        ${card(labels.debt,fmtMoney(debt+materialDebt),debt+materialDebt?'warn':'')}
+        ${card(labels.debt,fmtMoney(debt),debt?'warn':'')}
       </div><div class="hint">${matL().tuition}: ${dashboardNumber(fmtMoney(revenue))} · ${matL().received}: ${dashboardNumber(fmtMoney(materialRevenue))} · ${matL().balance}: ${dashboardNumber(fmtMoney(materialDebt))}</div>
     </div>
     <div class="panel dashboard-debt-compact">
