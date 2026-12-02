@@ -1028,7 +1028,7 @@ function icon(name){ return '<svg class="icon" viewBox="0 0 24 24">'+ (ICONS[nam
 let DATA = null; // CRM data initialized by loadData() on startup
 
 function uid(p){ return p+'_'+Math.random().toString(36).slice(2,9); }
-function todayISO(){ const d=new Date(); return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-'); }
+function todayISO(){return new Date(Date.now()+5*3600000).toISOString().slice(0,10);}
 
 function bayonNowTime(){const d=new Date();return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
 function bayonTimeValue(x){return /^([01]\d|2[0-3]):[0-5]\d$/.test(x||'')?x:'';}
@@ -1172,34 +1172,55 @@ function lastCycleDue(s,at=todayISO()){
  return due>at?cycleDate(anchor,off-1):due;
 }
 function nextCycleDue(s,at=todayISO()){
+ if(!isActiveStudent(s))return null;
  const anchor=paymentAnniversary(s); if(!validISO(anchor))return null;
  if(at<anchor)return anchor;
  const [y,m]=anchor.split('-').map(Number),[yy,mm]=at.split('-').map(Number);
  let off=(yy-y)*12+mm-m;return cycleDate(anchor,off)<=at?cycleDate(anchor,off+1):cycleDate(anchor,off);
 }
 function enrollmentPeriods(s){
- const original=s.joinDate||todayISO();
- const periods=[{start:original,end:null}];
- (s.enrollmentHistory||[]).forEach(e=>{
-   if(e.inactiveAt||e.inactiveSince){ const last=periods[periods.length-1]; if(last)last.end=e.inactiveAt||e.inactiveSince; }
-   if(e.reenrolledAt)periods.push({start:e.reenrolledAt,end:null});
- });
- if(s.active===false && s.inactiveSince) periods[periods.length-1].end=s.inactiveSince;
- // Older sandbox re-enrollments had no explicit inactivity event, but previousInactiveSince was saved.
- (s.enrollmentHistory||[]).forEach(e=>{if(e.reenrolledAt&&e.previousInactiveSince){const i=periods.findIndex(p=>p.start===e.reenrolledAt);if(i>0)periods[i-1].end=e.previousInactiveSince;}});
- return periods.filter(p=>validISO(p.start));
+ const periods=[]; if(validISO(s.joinDate)) periods.push({start:s.joinDate,end:null});
+ for(const e of (s.enrollmentHistory||[])){
+  const last=periods.at(-1), end=e.inactiveAt||e.inactiveSince;
+  if(last&&validISO(end)&&end>=last.start)last.end=last.end&&last.end<end?last.end:end;
+  if(validISO(e.reenrolledAt)&&(!last||e.reenrolledAt>last.start||(e.reenrolledAt===last.start&&last.end===last.start))){
+   if(last){const prev=e.previousInactiveSince; if(validISO(prev)&&prev>=last.start&&prev<=e.reenrolledAt)last.end=last.end&&last.end<prev?last.end:prev; if(!last.end||last.end>e.reenrolledAt)last.end=e.reenrolledAt;}
+   periods.push({start:e.reenrolledAt,end:null});
+  }
+ }
+ const last=periods.at(-1);
+ if(validISO(s.reenrollmentDate)&&(!last||s.reenrollmentDate>last.start)){
+  if(last){const end=s.inactiveSince; if(validISO(end)&&end>=last.start&&end<=s.reenrollmentDate)last.end=end; if(!last.end||last.end>s.reenrollmentDate)last.end=s.reenrollmentDate;}
+  periods.push({start:s.reenrollmentDate,end:null});
+ }
+ if(s.active===false&&periods.length){const p=periods.at(-1);if(validISO(s.inactiveSince)&&s.inactiveSince>=p.start)p.end=p.end&&p.end<s.inactiveSince?p.end:s.inactiveSince;else if(!p.end)p.end=p.start;}
+ return periods;
 }
 function cycleCharges(s,at=todayISO()){
- const charges=[];const fee=Math.max(0,Number(s.price)||0);
- enrollmentPeriods(s).forEach(period=>{
-  const stop=period.end&&period.end<at?period.end:at;
+ const charges=new Map(), fee=Math.max(0,Number(s.tuitionBasePrice??s.price)||0);
+ const changes=(s.tuitionPriceHistory||[]).filter(x=>validISO(x.effectiveDate)).slice().sort((a,b)=>a.effectiveDate.localeCompare(b.effectiveDate));
+ for(const period of enrollmentPeriods(s)){
   for(let i=0;i<600;i++){
    const due=cycleDate(period.start,i);
-   if(!due||due>stop||(period.end&&due>=period.end))break;
-   charges.push({date:due,amount:fee});
+   if(!due||due>at||(period.end&&due>=period.end))break;
+   const change=changes.filter(x=>x.effectiveDate<=due).at(-1);
+   charges.set(due,{date:due,amount:change?Math.max(0,Number(change.price)||0):fee});
   }
- });
- return charges.sort((a,b)=>a.date.localeCompare(b.date));
+ }
+ // Explicitly verified charges survive subsequent changes in price or enrollment.
+ for(const [date,value] of Object.entries(s.tuitionChargeOverrides||{})){
+  if(charges.has(date)&&Number.isFinite(Number(value))&&Number(value)>=0)charges.set(date,{date,amount:Number(value)});
+ }
+ return [...charges.values()].sort((a,b)=>a.date.localeCompare(b.date));
+}
+function changeTuitionPrice(s,price,at=todayISO()){
+ const effectiveDate=isActiveStudent(s)?(lastCycleDue(s,at)||paymentAnniversary(s)):at;
+ if(s.tuitionBasePrice==null)s.tuitionBasePrice=Number(s.price)||0;
+ const fixed=s.tuitionChargeOverrides||(s.tuitionChargeOverrides={});
+ for(const c of cycleCharges(s,at))if(!isActiveStudent(s)||c.date<effectiveDate)fixed[c.date]=c.amount;
+ if(isActiveStudent(s)&&validISO(effectiveDate))fixed[effectiveDate]=price;
+ (s.tuitionPriceHistory||(s.tuitionPriceHistory=[])).push({effectiveDate,price,previousPrice:Number(s.price)||0,changedAt:new Date().toISOString()});
+ s.price=price;
 }
 function paymentsThrough(s,at=todayISO()){
  return (s.payments||[]).filter(p=>p.date<=at).reduce((a,p)=>a+Math.max(0,Number(p.amount)||0),0);
@@ -1220,8 +1241,9 @@ function referralEntries(){
  return entries;
 }
 function creditTotals(s,at=todayISO()){
- const earned=referralEntries().filter(r=>r.referrerId===s.id&&r.status==='earned'&&r.date<=at).reduce((a,r)=>a+Math.max(0,Number(r.amount)||0),0);
- const cash=referralEntries().filter(r=>r.referrerId===s.id&&r.status==='earned'&&r.date<=at).reduce((a,r)=>a+Math.max(0,Number(r.paidCash)||0),0);
+ const entries=referralEntries().filter(r=>r.referrerId===s.id&&r.status==='earned'&&r.date<=at);
+ const earned=entries.reduce((a,r)=>a+Math.max(0,Number(r.amount)||0),0);
+ const cash=entries.reduce((a,r)=>a+Math.max(0,Number(r.paidCash)||0),0);
  const legacy=Object.entries(s.discountsUsed||{}).filter(([k])=>k<=monthKey(at)).reduce((a,[,v])=>a+Math.max(0,Number(v)||0),0);
  const available=Math.max(0,earned-cash);
  // Legacy applied discounts are included in total credits, not deducted again.
@@ -1261,19 +1283,28 @@ function overdueMonthLabels(s,at=todayISO()){
  return periods.map(c=>fmtDate(c.date)+' — '+fmtMoney(c.amount)).join(' · ');
 }
 function overdueStudents(){
- const at=todayISO();return DATA.students.filter(s=>isActiveStudent(s)&&accountStatus(s,at).remaining>0&&accountStatus(s,at).oldestDue<=at);
+ const at=todayISO();return DATA.students.filter(s=>accountStatus(s,at).remaining>0&&accountStatus(s,at).oldestDue<=at);
 }
 function toggleStudentActive(id,event){
- if(event)event.stopPropagation();const s=DATA.students.find(x=>x.id===id);if(!s)return;
+ if(event)event.stopPropagation();if(!isCEO())return;const s=DATA.students.find(x=>x.id===id);if(!s)return;
  s.enrollmentHistory=s.enrollmentHistory||[];
  if(isActiveStudent(s)){
   if(!isCEO()){toast(state.uiLang==='ru'?'Только CEO может деактивировать ученика':'Танҳо роҳбар метавонад хонандаро ғайрифаъол кунад','err');return;}
-  if(!confirm(state.uiLang==='ru'?'Отметить ученика неактивным?':'Хонандаро ғайрифаъол кунед?'))return;
-  const date=todayISO();s.enrollmentHistory.push({inactiveAt:date});s.inactiveSince=date;s.active=false;
+  
+  const date=prompt(state.uiLang==='ru'?'Дата ухода (ГГГГ-ММ-ДД)':'Санаи хориҷшавӣ (YYYY-MM-DD)',todayISO());if(date===null)return;if(!validISO(date)||date>todayISO()||date<s.joinDate){toast('Invalid date','err');return;}
+  if(date<paymentAnniversary(s)){
+   // Cancel enrollment events at or after the backdated departure.
+   const preserved=cycleCharges(s,date).filter(c=>c.date<date);
+   s.enrollmentHistory=s.enrollmentHistory.filter(e=>{const d=e.reenrolledAt||e.inactiveAt||e.inactiveSince;return !validISO(d)||d<date;});
+   s.reenrollmentDate=s.enrollmentHistory.filter(e=>validISO(e.reenrolledAt)).at(-1)?.reenrolledAt||null;
+   const fixed=s.tuitionChargeOverrides||(s.tuitionChargeOverrides={});
+   for(const c of preserved)fixed[c.date]=c.amount;
+  }
+  const fixed=s.tuitionChargeOverrides||(s.tuitionChargeOverrides={}); for(const c of cycleCharges(s,date))if(c.date<date&&!(c.date in fixed))fixed[c.date]=c.amount; for(const d of Object.keys(fixed))if(d>=date)delete fixed[d]; s.enrollmentHistory.push({inactiveAt:date});s.inactiveSince=date;s.active=false;
  }else{
   const date=prompt(state.uiLang==='ru'?'Дата повторного зачисления (ГГГГ-ММ-ДД)':'Санаи бозгашт (YYYY-MM-DD)',todayISO());
-  if(!validISO(date)||date>todayISO()){toast('Invalid date','err');return;}
-  s.enrollmentHistory.push({reenrolledAt:date,previousInactiveSince:s.inactiveSince||null});s.reenrollmentDate=date;s.active=true;s.inactiveSince=null;
+  if(date===null)return;if(!validISO(date)||date>todayISO()||date<(s.inactiveSince||paymentAnniversary(s))){toast('Invalid date','err');return;}
+  if(s.tuitionBasePrice==null)s.tuitionBasePrice=Number(s.price)||0; const fixed=s.tuitionChargeOverrides||(s.tuitionChargeOverrides={});for(const c of cycleCharges(s,date))if(c.date<date)fixed[c.date]=c.amount; s.enrollmentHistory.push({reenrolledAt:date,previousInactiveSince:s.inactiveSince||null});s.reenrollmentDate=date;s.active=true;s.inactiveSince=null; fixed[date]=Math.max(0,Number(s.price)||0); (s.tuitionPriceHistory||(s.tuitionPriceHistory=[])).push({effectiveDate:date,price:Number(s.price)||0,changedAt:new Date().toISOString()});
  }
  saveData();renderApp();
 }
@@ -1310,7 +1341,7 @@ async function doLogin(){
   // Reuse an existing authenticated session only after the user presses Login.
   // Otherwise authenticate with the supplied email and password.
   const {data:{session}}=await sb.auth.getSession();
-  if(!session || email || password){
+  if(!session || password || (email && email.toLowerCase() !== (session.user?.email||'').toLowerCase())){
    const {error}=await sb.auth.signInWithPassword({email,password});
    if(error)throw error;
   }
@@ -1578,7 +1609,7 @@ function dashboardEscape(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&a
 function renderDashboard(){
   const students=DATA.students||[], active=students.filter(isActiveStudent);
   const receivables=receivablesMonthEnd(), at=todayISO(), m=currentMonthKey();
-  const debtors=Array.from(new Map([...overdueStudents(),...active.filter(s=>matOverdueDebt(s.id)>0)].map(s=>[s.id,s])).values()), overdueIds=new Set(debtors.map(s=>s.id));
+  const debtors=Array.from(new Map([...overdueStudents(),...students.filter(s=>matOverdueDebt(s.id)>0)].map(s=>[s.id,s])).values()), overdueIds=new Set(debtors.map(s=>s.id));
   // Fully settled active students only: any outstanding tuition (including
   // previous months and charges due by month-end) OR materials excludes them.
   // A partial payment never counts as fully paid. Students without any
@@ -1595,7 +1626,7 @@ function renderDashboard(){
   const materialRevenue=matMonthIncome(m);
   const materialDebt=matCharges().reduce((n,ch)=>n+matRemaining(ch),0);
   const expenses=(DATA.expenses||[]).filter(e=>monthKey(e.date)===m).reduce((a,e)=>a+Number(e.amount||0),0);
-  const debt=debtors.reduce((a,s)=>a+accountStatus(s,at).remaining,0);
+  const debt=debtors.reduce((a,s)=>a+accountStatus(s,at).remaining+matOverdueDebt(s.id),0);
   const courseRows=(DATA.courses||[]).map(c=>({c,count:active.filter(s=>s.courseId===c.id).length})).sort((a,b)=>b.count-a.count);
   const maxCount=Math.max(1,...courseRows.map(r=>r.count));
   const ru=state.uiLang==='ru';
@@ -2406,6 +2437,7 @@ function submitEditStudent(studentId){
   s.fullName = name;
   s.parentPhone = phone;
   s.courseId = courseId;
+  if(price!==Number(s.price))changeTuitionPrice(s,price);
   s.price = price;
   pgAssign(s,document.getElementById('fEditGroup')?.value||'');
 
