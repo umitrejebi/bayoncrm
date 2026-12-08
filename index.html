@@ -1713,14 +1713,33 @@ function renderDashboard(){
   `;
 }
 
+let notificationSort = 'oldest';
+function sortedNotificationStudents(students, order){
+  const rows=students.map(s=>{
+    const st=studentStatus(s);
+    const dates=matCharges(s.id).filter(matOverdue).map(ch=>ch.date);
+    if(st.oldestDue && st.oldestDue<=todayISO()) dates.push(st.oldestDue);
+    return {s,date:dates.sort()[0]||'',amount:st.remaining+matOverdueDebt(s.id)};
+  });
+  const name=(a,b)=>String(a.s.fullName||'').localeCompare(String(b.s.fullName||''),state.uiLang==='ru'?'ru':'tg')||String(a.s.id).localeCompare(String(b.s.id));
+  return rows.sort((a,b)=>{
+    if(order==='name') return name(a,b);
+    if(order==='amount') return b.amount-a.amount||name(a,b);
+    if(!a.date||!b.date) return (a.date? -1:b.date?1:0)||name(a,b);
+    return (order==='newest'?b.date.localeCompare(a.date):a.date.localeCompare(b.date))||name(a,b);
+  }).map(r=>r.s);
+}
 function renderNotifications(){
-  const debtors = notificationStudents();
+  const debtors = sortedNotificationStudents(notificationStudents(),notificationSort);
+  const ru=state.uiLang==='ru';
+  const options=[['oldest',ru?'Сначала самые давние':'Аввал қарзҳои кӯҳна'],['newest',ru?'Сначала недавние':'Аввал қарзҳои нав'],['name',ru?'По имени (А–Я)':'Аз рӯи ном (А–Я)'],['amount',ru?'По сумме (убывание)':'Аз рӯи маблағ (зиёд ба кам)']];
 
   return `
   <div class="panel">
     <div class="panel-head">
       <h3>${t('notificationsTitle')}</h3>
       <div class="spacer"></div>
+      <label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${bayonSortLabel()} <select class="chip-select" onchange="notificationSort=this.value;renderApp()">${options.map(([value,label])=>`<option value="${value}" ${notificationSort===value?'selected':''}>${label}</option>`).join('')}</select></label>
       <span class="badge" style="font-size:.85rem; padding:4px 10px;">${debtors.length} хонанда</span>
     </div>
     ${debtors.length === 0 ? `
