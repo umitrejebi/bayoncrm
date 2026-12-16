@@ -788,9 +788,43 @@ function safeCloudData(){
 function cloudBanner(msg, fatal=false){
   let el=document.getElementById('bayon-cloud-banner');
   if(!el){el=document.createElement('div');el.id='bayon-cloud-banner';el.style.cssText='position:fixed;bottom:12px;right:12px;left:auto;z-index:1000;padding:5px 10px;max-width:min(340px,calc(100vw - 24px));border-radius:999px;background:#123b26;color:white;text-align:center;font:600 11px system-ui;box-shadow:0 2px 10px #0003;line-height:1.3;overflow-wrap:anywhere';document.body.appendChild(el)}
-  el.textContent=msg;el.style.background=fatal?'#9e3024':'#123b26';
+  el.onclick=()=>{if(state.user?.role==='teacher'){const prefix='bayon-grade-pending:'+state.user.id+':';const drafts=Object.keys(localStorage).filter(k=>k.startsWith(prefix)).map(k=>JSON.parse(localStorage.getItem(k)));if(drafts.length)bayonDownload('BAYON_PENDING_GRADES.json',JSON.stringify(drafts,null,2),'application/json');}else if(state.user&&(cloudDirty||cloudBlocked))cloudExportDraft();};el.textContent=msg;el.style.background=fatal?'#9e3024':'#123b26';
 }
-function cloudStop(message){cloudBlocked=true;cloudBanner(message,true);alert(message);}
+function cloudStop(message){cloudBlocked=true;cloudDirty=true;cloudPersist();cloudBanner(message,true);alert(message+'\nPending changes retained. Click the status banner to export the recovery draft.');}
+let cloudRetryAt=0, cloudRenderDeferred=false;
+function cloudEditing(){return document.getElementById('overlay')?.classList.contains('show')||!!document.activeElement?.closest('input,textarea,select,[contenteditable=true]');}
+function cloudRenderSafe(){if(cloudEditing()){cloudRenderDeferred=true;return;}cloudRenderDeferred=false;renderApp();}
+// Three-way merge: only independent changes are combined. Ambiguous edits stop safely.
+function cloudEqual(a,b){
+ if(a===b)return true;if(a==null||b==null||typeof a!==typeof b||typeof a!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
+ const ak=Object.keys(a),bk=Object.keys(b);return ak.length===bk.length&&ak.every(k=>Object.prototype.hasOwnProperty.call(b,k)&&cloudEqual(a[k],b[k]));
+}
+// Recovery is per account and per tab; never automatically replay another account's data.
+const cloudTab=sessionStorage.getItem('bayon-sync-tab')||crypto.randomUUID();
+sessionStorage.setItem('bayon-sync-tab',cloudTab);
+function cloudKey(){return 'bayon-sync-v2:'+state.user.id+':'+cloudTab;}
+function cloudPersist(){try{if(!state.user||state.user.role==='teacher')return true;if(cloudDirty||cloudPending||cloudBlocked)localStorage.setItem(cloudKey(),JSON.stringify({base:JSON.parse(cloudSavedSnapshot),local:safeCloudData()}));else localStorage.removeItem(cloudKey());return true;}catch(e){cloudBanner('Recovery storage unavailable — keep this tab open',true);return false;}}
+function cloudRestore(){try{const raw=localStorage.getItem(cloudKey());if(!raw)return;const j=JSON.parse(raw);const merged=cloudMerge(j.base,j.local,safeCloudData());DATA={...merged,admins:[state.user]};cloudDirty=!cloudEqual(merged,JSON.parse(cloudSavedSnapshot));cloudPersist();}catch(e){cloudBanner('Recovery conflict — saved draft retained; click status to export',true);cloudBlocked=true;}}
+function cloudExportDraft(){const raw=localStorage.getItem(cloudKey());if(raw)bayonDownload('BAYON_PENDING_SYNC.json',raw,'application/json');}
+function cloudMerge(base,local,remote,path='data'){
+ const eq=cloudEqual;
+ if(eq(local,base))return remote;if(eq(remote,base)||eq(local,remote))return local;
+ const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+ if(obj(base)&&obj(local)&&obj(remote)){
+  const out=Object.create(null);for(const k of new Set([...Object.keys(base),...Object.keys(local),...Object.keys(remote)])){
+   const v=cloudMerge(base[k],local[k],remote[k],path+'.'+k);if(v!==undefined)out[k]=v;
+  }return out;
+ }
+ if(path==='data.performanceAudit'&&[base,local,remote].every(Array.isArray)&&base.every((v,i)=>eq(v,local[i])&&eq(v,remote[i]))){
+  const out=remote.slice();const remaining=remote.slice(base.length);for(const v of local.slice(base.length)){const i=remaining.findIndex(x=>eq(x,v));if(i>=0)remaining.splice(i,1);else out.push(v);}return out;
+ }
+ const keyed=a=>Array.isArray(a)&&a.every(x=>obj(x)&&typeof x.id==='string'&&x.id)&&new Set(a.map(x=>x.id)).size===a.length;
+ if(keyed(base)&&keyed(local)&&keyed(remote)){
+  const map=a=>Object.fromEntries(a.map(x=>[x.id,x]));const merged=cloudMerge(map(base),map(local),map(remote),path);
+  return [...new Set([...remote,...local].map(x=>x.id))].filter(id=>Object.prototype.hasOwnProperty.call(merged,id)).map(id=>merged[id]);
+ }
+ throw Error('Concurrent edit at '+path);
+}
 async function cloudRead(){
  const {data,error}=await sb.from('bayon_data').select('data,version').eq('id','main').single();
  if(error)throw error;
@@ -815,23 +849,23 @@ async function cloudEnter(authenticatedUser){
  if(!Array.isArray(DATA.materialPayments))DATA.materialPayments=[];
  if(!Array.isArray(DATA.referralLedger))DATA.referralLedger=[];
  cloudSavedSnapshot=JSON.stringify(safeCloudData());
- ceoTeaching=false;state.user=who;state.page='dashboard';cloudBlocked=false;cloudDirty=false;
- showApp();cloudBanner('☁ Bayon Cloud connected');
+ ceoTeaching=false;state.user=who;state.page='dashboard';cloudBlocked=false;cloudDirty=false;cloudRetryAt=0;cloudRenderDeferred=false;
+ cloudRestore();showApp();if(!cloudBlocked)cloudBanner(cloudDirty?'☁ Pending recovery':'☁ Bayon Cloud connected');
  if(cloudSyncTimer)clearInterval(cloudSyncTimer);
- cloudSyncTimer=setInterval(cloudPoll,12000);
+ cloudSyncTimer=setInterval(cloudPoll,12000);if(cloudDirty&&!cloudBlocked)void cloudFlush();
 }
 async function manualCloudRefresh(){
  if(state.user?.role==='teacher'){await teacherRefresh();return;}
  if(!state.user)return;
- if(cloudPending||cloudDirty||cloudBlocked){
+ if(cloudPending||cloudDirty||cloudBlocked||cloudEditing()){
   toast(state.uiLang==='ru'?'Сначала дождитесь сохранения изменений':'Аввал нигоҳдории тағйиротро интизор шавед','err');return;
  }
  const button=document.getElementById('safeRefreshBtn');
  if(button)button.disabled=true;
  try{
-  const refreshingUser=state.user;
+  const refreshingUser=state.user,refreshVersion=cloudVersion;
   const row=await cloudRead();
-  if(state.user!==refreshingUser||logoutInProgress)return;
+  if(state.user!==refreshingUser||cloudVersion!==refreshVersion||logoutInProgress||cloudPending||cloudDirty||cloudBlocked||cloudEditing())return;
   if(row.version!==cloudVersion){
    const who=state.user, page=state.page, opened=state.openStudent;
    DATA={...row.data,admins:[who]};cloudVersion=row.version;
@@ -844,34 +878,46 @@ async function manualCloudRefresh(){
  finally{const btn=document.getElementById('safeRefreshBtn');if(btn)btn.disabled=false;}
 }
 async function cloudPoll(){
- if(!state.user||logoutInProgress||cloudPending||cloudDirty||cloudBlocked)return;
- const pollingUser=state.user;
+ if(!state.user||logoutInProgress||cloudPending||cloudBlocked)return;
+ if(cloudDirty){if(Date.now()>=cloudRetryAt)void cloudFlush();return;}
+ if(cloudEditing())return;
+ if(cloudRenderDeferred)cloudRenderSafe();
+ const pollingUser=state.user,version=cloudVersion;
  try{
   const row=await cloudRead();
-  if(state.user!==pollingUser||logoutInProgress||row.version===cloudVersion||cloudPending||cloudDirty||document.activeElement?.classList.contains('gb-cell'))return;
-  const who=state.user;DATA={...row.data,admins:[who]};cloudVersion=row.version;
+  if(state.user!==pollingUser||logoutInProgress||cloudVersion!==version||row.version===cloudVersion||cloudPending||cloudDirty||cloudBlocked||cloudEditing())return;
+  DATA={...row.data,admins:[state.user]};cloudVersion=row.version;
   cloudSavedSnapshot=JSON.stringify(safeCloudData());
-  renderApp();cloudBanner('☁ Updated from Supabase');
+  cloudRenderSafe();cloudBanner('☁ Updated from Supabase');
  }catch(e){cloudBanner('Cloud refresh failed: '+e.message,true)}
 }
 async function cloudFlush(){
- if(cloudPending||cloudBlocked||!state.user)return;
+ if(cloudPending||cloudBlocked||!state.user||Date.now()<cloudRetryAt)return;
  cloudPending=true;
  try{
-  while(cloudDirty && !cloudBlocked){
-   cloudDirty=false;
+  let conflicts=0;
+  while(cloudDirty&&!cloudBlocked){
    const snapshot=JSON.stringify(safeCloudData());
-   if(snapshot===cloudSavedSnapshot)continue;
+   if(cloudEqual(JSON.parse(snapshot),JSON.parse(cloudSavedSnapshot))){cloudDirty=false;break;}
    const {data,error}=await sb.from('bayon_data').update({data:JSON.parse(snapshot)}).eq('id','main').eq('version',cloudVersion).select('version').maybeSingle();
    if(error)throw error;
-   if(!data){cloudStop('SAVE CONFLICT: Another device changed the database. Stop editing here, export a backup, then reload to receive the latest cloud records.');break;}
-   cloudVersion=data.version;cloudSavedSnapshot=snapshot;
-   cloudBanner('☁ Saved to Supabase');
+   if(!data){
+    if(++conflicts>5)throw Error('Database busy; retrying');
+    const row=await cloudRead();
+    let merged;
+    try{merged=cloudMerge(JSON.parse(cloudSavedSnapshot),safeCloudData(),row.data);}catch(e){cloudStop(e.message+'. Unsaved changes retained. Export a backup before reloading.');break;}
+    DATA={...merged,admins:[state.user]};cloudVersion=row.version;cloudSavedSnapshot=JSON.stringify(row.data);cloudRenderDeferred=true;cloudPersist();
+    continue;
+   }
+   conflicts=0;cloudVersion=data.version;cloudSavedSnapshot=snapshot;
+   cloudDirty=!cloudEqual(safeCloudData(),JSON.parse(snapshot));cloudPersist();
+   cloudRetryAt=0;cloudBanner('☁ Saved to Supabase');
   }
- }catch(e){cloudStop('Cloud save failed: '+e.message+'. Do not close this tab; export a backup before reloading.');}
- finally{cloudPending=false}
+ }catch(e){cloudDirty=true;cloudRetryAt=Date.now()+12000;cloudBanner('Save pending — retrying: '+e.message,true);}
+ finally{cloudPending=false;cloudPersist();if(!cloudDirty&&!cloudBlocked&&cloudRenderDeferred)cloudRenderSafe();}
 }
-window.addEventListener('beforeunload',e=>{if(cloudPending||cloudDirty){e.preventDefault();e.returnValue='Unsaved cloud changes';}});
+window.addEventListener('online',()=>{cloudRetryAt=0;if(cloudDirty&&!cloudBlocked)void cloudFlush();});
+window.addEventListener('beforeunload',e=>{if(cloudPending||cloudDirty||cloudBlocked){e.preventDefault();e.returnValue='Unsaved cloud changes';}});
 
 const UI_LANG_KEY = 'bayon_ui_lang';
 const SESSION_KEY = 'bayon_session_user';
@@ -1125,9 +1171,10 @@ function downloadBayonBackup(){
 }
 function saveData(){
  if(state.user?.role==='teacher')return;
- if(cloudBlocked){cloudBanner('Cloud saving is blocked. Export a backup before reloading.',true);return;}
+ if(cloudBlocked){cloudDirty=true;cloudBanner('Cloud saving is blocked. Export a backup before reloading.',true);return;}
  if(!state.user)return;
  cloudDirty=true;
+ cloudPersist();
  cloudBanner('☁ Saving...');
  void cloudFlush();
 }
@@ -3024,7 +3071,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
 async function teacherFetch(){const {data,error}=await sb.rpc('bayon_teacher_read');if(error)throw error;return data;}
 async function teacherEnter(who){const data=await teacherFetch();DATA={...data,admins:[who]};state.user=who;state.page='teacher';pgSelected='';pgMonth=currentMonthKey();cloudBlocked=false;cloudDirty=false;if(cloudSyncTimer)clearInterval(cloudSyncTimer);showApp();cloudBanner('☁ Bayon Cloud connected');}
-async function teacherRefresh(){if(cloudPending)return;try{const who=state.user,data=await teacherFetch();if(state.user!==who)return;DATA={...data,admins:[who]};if(!pgGroups().some(g=>g.id===pgSelected))pgSelected='';renderApp();cloudBanner('☁ Updated from Supabase');}catch(e){cloudBanner(e.message,true);}}
+async function teacherRefresh(){if(cloudPending)return;try{const who=state.user,data=await teacherFetch();if(state.user!==who||cloudPending||cloudEditing())return;DATA={...data,admins:[who]};if(!pgGroups().some(g=>g.id===pgSelected))pgSelected='';renderApp();cloudBanner('☁ Updated from Supabase');}catch(e){cloudBanner(e.message,true);}}
 function syncThemeButton(){const root=document.documentElement,dark=root.dataset.theme==='dark'||(!root.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches),btn=document.getElementById('themeSwitchBtn');if(!btn)return;btn.innerHTML=dark?'<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg>':'<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.9 13.3A9 9 0 0 1 10.7 3.1 9 9 0 1 0 20.9 13.3Z"/></svg>';btn.setAttribute('aria-pressed',String(dark));btn.title=dark?'Light mode':'Dark mode';btn.setAttribute('aria-label',btn.title);}
 function teacherTheme(){const root=document.documentElement,dark=root.dataset.theme==='dark'||(!root.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);root.dataset.theme=dark?'light':'dark';try{localStorage.setItem('bayon-ui-theme',root.dataset.theme);}catch(e){}syncThemeButton();}
 (function(){try{const saved=localStorage.getItem('bayon-ui-theme');if(saved==='dark'||saved==='light')document.documentElement.dataset.theme=saved;}catch(e){}syncThemeButton();matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change',syncThemeButton);})();
@@ -3033,7 +3080,18 @@ let teacherRankRequest=0;
 async function teacherRefreshRanks(){if(ceoTeaching){pgRefreshRanks();return;}if(state.user?.role!=='teacher'||!pgSelected)return;const who=state.user,month=pgMonth,group=pgSelected,request=++teacherRankRequest;try{const {data,error}=await sb.rpc('bayon_teacher_ranks',{p_month:month});if(error)throw error;if(request!==teacherRankRequest||state.user!==who||pgMonth!==month||pgSelected!==group)return;document.querySelectorAll('.gb-rank[data-rank-id]').forEach(el=>{const rank=data?.[el.dataset.rankId];el.textContent=rank?'#'+rank:'—';el.dataset.place=rank||'';el.title='';});}catch(e){if(request===teacherRankRequest&&state.user===who&&pgMonth===month&&pgSelected===group)document.querySelectorAll('.gb-rank[data-rank-id]').forEach(el=>{el.textContent='—';el.dataset.place='';el.title=e.message;});}}
 function teacherPage(){const gs=teachingGroups(),g=gs.find(x=>x.id===pgSelected);if(!g){const students=(DATA.students||[]).filter(isActiveStudent);return `<div class="teacher-area"><div class="pg-stats teacher-stats">${[[pgT('Гурӯҳҳои ман','Мои группы'),gs.length,'users'],[pgT('Хонандагон','Ученики'),students.filter(s=>gs.some(g=>g.id===s.groupId)).length,'user'],[pgT('Дарсҳо дар ин моҳ','Занятия в этом месяце'),gs.reduce((n,g)=>n+pgGradeDates(g,currentMonthKey()).length,0),'calendar']].map(([l,n,i])=>`<div class="panel pg-stat"><span class="premium-symbol">${icon(i)}</span><div><div class="hint">${l}</div><strong>${n}</strong></div></div>`).join('')}</div><div class="panel teacher-groups"><div class="panel-head pg-ranking-head"><h3>${icon('users')} ${pgT('Гурӯҳҳои ман','Мои группы')}</h3></div><div class="tbl-wrap"><table class="tbl teacher-group-table"><thead><tr>${[pgT('Гурӯҳ','Группа'),pgT('Забон / сатҳ','Язык / уровень'),pgT('Ҷадвал','Расписание'),pgT('Хонандагон','Ученики'),''].map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${gs.map((g,i)=>`<tr onclick="teacherOpen(${i})" style="cursor:pointer"><td><div class="name-cell"><div class="avatar" style="background:var(--leaf);color:white">${icon('users')}</div><strong>${pgEsc(g.name)}</strong></div></td><td>${pgEsc(g.language||'')} / ${pgEsc(g.level||'')}</td><td>${(g.days||[]).map(d=>pgDays()[d]).join(', ')} ${pgEsc(g.start||'')}–${pgEsc(g.end||'')}</td><td>${students.filter(s=>s.groupId===g.id).length}</td><td><button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();teacherOpen(${i})">${pgT('Дафтари холҳо','Журнал')} →</button></td></tr>`).join('')||`<tr><td colspan="5">${pgT('Гурӯҳ таъин нашудааст','Нет назначенных групп')}</td></tr>`}</tbody></table></div></div><div class="teacher-account panel"><div><strong>${pgEsc(state.user.fullName||'')}</strong><div class="hint">${pgT('Омӯзгор','Учитель')}</div></div><button class="btn btn-ghost btn-sm" onclick="teacherTheme()">${pgT('Равшан / торик','Светлая / тёмная')}</button><button class="btn btn-ghost btn-sm" onclick="doLogout()">${pgT('Баромадан','Выйти')}</button></div></div>`;}return pgGradebook();}
 let teacherQueue=Promise.resolve(),teacherJobs=0,teacherFailures=0;
-function teacherSave(el){const old=el.dataset.mark||'',raw=el.value.trim().toUpperCase();if(raw===old||el.disabled)return;if(!raw||(old&&!(old==='L'&&(/^(100|[0-9]{1,2})L?$/.test(raw))))){el.value=old;return;}if(!pgLessonOpen(pgGroups().find(g=>g.id===pgSelected),el.dataset.key)){el.value=old;el.disabled=true;return;}if(raw&&!(/^(100|[0-9]{1,2})$/.test(raw)||/^(A|E|L|(100|[0-9]{1,2})L)$/.test(raw))){el.value=old;return;}const who=state.user,gid=pgSelected,sid=el.dataset.sid,day=el.dataset.key,month=day.slice(0,7),value=raw===''?null:/^\d+$/.test(raw)?Number(raw):raw;el.disabled=true;el.dataset.pending='1';teacherJobs++;cloudPending=true;cloudBanner('☁ Saving '+teacherJobs+'…');teacherQueue=teacherQueue.then(async()=>{try{if(state.user!==who)throw Error('Session changed');const {data,error}=await sb.rpc('bayon_teacher_save',{p_group:gid,p_student:sid,p_day:day,p_value:value});if(error)throw error;const all=DATA.performanceGrades||(DATA.performanceGrades={}),group=all[gid]||(all[gid]={}),m=group[month]||(group[month]={}),r=m[sid]||(m[sid]={});if(data==null)delete r[day];else r[day]=data;const g=pgGroups().find(x=>x.id===gid);if(pgSelected===gid&&pgMonth===month&&g){const current=[...document.querySelectorAll('.gb-cell')].find(x=>x.dataset.sid===sid&&x.dataset.key===day);if(current){current.value=data??'';current.dataset.mark=data??'';current.disabled=!!data&&data!=='L'||!pgLessonOpen(g,day);delete current.dataset.pending;delete current.dataset.failed;const stats=current.closest('tr').querySelectorAll('.gb-stat'),dates=pgJournalDates(g,month,m);[pgJournalValues(g,month,sid).filter(v=>v==='A').length,pgJournalValues(g,month,sid).filter(v=>v==='E').length,pgJournalValues(g,month,sid).filter(pgIsLate).length,pgJournalScore(g,month,sid)].forEach((v,i)=>{if(stats[i])stats[i].textContent=v;});}}}catch(e){teacherFailures++;el.disabled=!pgLessonOpen(pgGroups().find(g=>g.id===gid),day);el.value=old;delete el.dataset.pending;el.dataset.failed='1';el.title=e.message;alert('Grade not saved: '+raw+' — '+e.message);}finally{teacherJobs--;cloudPending=teacherJobs>0;if(!teacherJobs)void teacherRefreshRanks();cloudBanner(teacherFailures?'⚠ '+teacherFailures+' failed save(s); check marked cells':teacherJobs?'☁ Saving '+teacherJobs+'…':'☁ Saved to Supabase',teacherFailures>0);}});}
+async function teacherSubmit(who,args){
+ const key='bayon-grade-pending:'+who.id+':'+cloudTab+':'+args.p_group+':'+args.p_student+':'+args.p_day;
+ try{localStorage.setItem(key,JSON.stringify(args));}catch(e){cloudBanner('Grade recovery storage unavailable',true);}
+ for(let attempt=0;attempt<3;attempt++){
+  if(state.user!==who)throw Error('Session changed');
+  let result;try{result=await sb.rpc('bayon_teacher_save',args);}catch(e){result={error:e};}
+  if(!result.error){try{localStorage.removeItem(key);}catch(e){}return result.data;}
+  const e=result.error;if(!/fetch|network|timeout|connection|502|503|504/i.test(e.message||'')||attempt===2)throw e;
+  await new Promise(r=>setTimeout(r,1000*(attempt+1)));
+ }
+}
+function teacherSave(el){const old=el.dataset.mark||'',raw=el.value.trim().toUpperCase();if(raw===old||el.disabled)return;if(!raw||(old&&!(old==='L'&&(/^(100|[0-9]{1,2})L?$/.test(raw))))){el.value=old;return;}if(!pgLessonOpen(pgGroups().find(g=>g.id===pgSelected),el.dataset.key)){el.value=old;el.disabled=true;return;}if(raw&&!(/^(100|[0-9]{1,2})$/.test(raw)||/^(A|E|L|(100|[0-9]{1,2})L)$/.test(raw))){el.value=old;return;}const who=state.user,gid=pgSelected,sid=el.dataset.sid,day=el.dataset.key,month=day.slice(0,7),value=raw===''?null:/^\d+$/.test(raw)?Number(raw):raw;el.disabled=true;el.dataset.pending='1';teacherJobs++;cloudPending=true;cloudBanner('☁ Saving '+teacherJobs+'…');teacherQueue=teacherQueue.then(async()=>{try{if(state.user!==who)throw Error('Session changed');const data=await teacherSubmit(who,{p_group:gid,p_student:sid,p_day:day,p_value:value});const all=DATA.performanceGrades||(DATA.performanceGrades={}),group=all[gid]||(all[gid]={}),m=group[month]||(group[month]={}),r=m[sid]||(m[sid]={});if(data==null)delete r[day];else r[day]=data;const g=pgGroups().find(x=>x.id===gid);if(pgSelected===gid&&pgMonth===month&&g){const current=[...document.querySelectorAll('.gb-cell')].find(x=>x.dataset.sid===sid&&x.dataset.key===day);if(current){current.value=data??'';current.dataset.mark=data??'';current.disabled=!!data&&data!=='L'||!pgLessonOpen(g,day);delete current.dataset.pending;delete current.dataset.failed;const stats=current.closest('tr').querySelectorAll('.gb-stat'),dates=pgJournalDates(g,month,m);[pgJournalValues(g,month,sid).filter(v=>v==='A').length,pgJournalValues(g,month,sid).filter(v=>v==='E').length,pgJournalValues(g,month,sid).filter(pgIsLate).length,pgJournalScore(g,month,sid)].forEach((v,i)=>{if(stats[i])stats[i].textContent=v;});}}}catch(e){teacherFailures++;el.disabled=!pgLessonOpen(pgGroups().find(g=>g.id===gid),day);el.value=old;delete el.dataset.pending;el.dataset.failed='1';el.title=e.message;alert('Grade not saved: '+raw+' — '+e.message);}finally{teacherJobs--;cloudPending=teacherJobs>0;if(!teacherJobs)void teacherRefreshRanks();cloudBanner(teacherFailures?'⚠ '+teacherFailures+' failed save(s); click here to export pending grades':teacherJobs?'☁ Saving '+teacherJobs+'…':'☁ Saved to Supabase',teacherFailures>0);}});}
 let teacherList=[],teacherListLoading=false,teacherListError='',teacherListReady=false;
 async function teacherListFetch(){if(!isCEO()||teacherListLoading)return;teacherListLoading=true;try{const {data,error}=await sb.rpc('bayon_ceo_list_teachers');if(error)throw error;teacherList=data||[];teacherListError='';}catch(e){teacherListError=e.message;}finally{teacherListLoading=false;teacherListReady=true;const host=document.getElementById('teacherListHost');if(host)host.innerHTML=teacherListMarkup();}}
 function teacherListMarkup(){const gs=pgGroups(),assigned=new Set(teacherList.flatMap(t=>t.groups||[])),count=ids=>(DATA.students||[]).filter(s=>s.active!==false&&ids.includes(s.groupId)).length;return `<div class="pg-stats teacher-stats">${[[pgT('Омӯзгорон','Учителя'),teacherList.length],[pgT('Гурӯҳҳои вобаста','Назначенные группы'),assigned.size],[pgT('Хонандагон','Ученики'),count([...assigned])]].map(([l,n],i)=>`<div class="panel pg-stat"><span class="premium-symbol">${icon(['user','cap','users'][i])}</span><div><div class="hint">${l}</div><strong>${n}</strong></div></div>`).join('')}</div><div class="panel teacher-directory"><div class="panel-head pg-ranking-head"><h3>${icon('users')} ${pgT('Омӯзгорон','Учителя')}</h3><div class="teacher-directory-actions"><button class="btn btn-ghost btn-sm" onclick="teacherListFetch()" title="${pgT('Навсозӣ','Обновить')}" aria-label="${pgT('Навсозӣ','Обновить')}">↻</button><button class="btn btn-primary" onclick="teacherEdit(-1)">${icon('plus')} ${pgT('Омӯзгори нав','Новый учитель')}</button></div></div><div class="search-wrap teacher-directory-search">${icon('search')}<input placeholder="${pgT('Ҷустуҷӯи омӯзгор','Поиск учителя')}" oninput="document.querySelectorAll('[data-teacher-search]').forEach(r=>r.hidden=!r.dataset.teacherSearch.includes(this.value.toLowerCase()))"></div><div class="tbl-wrap"><table class="tbl teacher-group-table"><thead><tr>${[pgT('Омӯзгор','Учитель'),pgT('Гурӯҳҳои вобаста','Назначенные группы'),pgT('Хонандагон','Ученики'),''].map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${teacherList.map((t,i)=>`<tr data-teacher-search="${pgEsc((t.name+' '+t.email).toLowerCase())}"><td><strong>${pgEsc(t.name||t.email)}${'sb_'+t.id===state.user?.id?' · CEO':''}</strong>${t.name&&t.name!==t.email?`<div class="hint">${pgEsc(t.email)}</div>`:''}</td><td>${(t.groups||[]).map(id=>`<span class="teacher-group-chip">${pgEsc(gs.find(g=>g.id===id)?.name||id)}</span>`).join('')||pgT('Бе гурӯҳ','Без группы')}</td><td>${count(t.groups||[])}</td><td><button class="btn btn-ghost btn-sm" onclick="teacherEdit(${i})" title="${pgT('Тағйир','Изменить')}" aria-label="${pgT('Тағйир','Изменить')}">${icon('edit')}</button></td></tr>`).join('')}</tbody></table></div>${teacherListError||!teacherListReady?`<p class="hint">${pgEsc(teacherListError||'Loading…')}</p>`:''}</div><div id="teacherEditor"></div>`;}
