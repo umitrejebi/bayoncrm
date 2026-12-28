@@ -829,7 +829,32 @@ function cloudBanner(msg, fatal=false){
   el.onclick=()=>{if(state.user?.role==='teacher'){const prefix='bayon-grade-pending:'+state.user.id+':';const drafts=Object.keys(localStorage).filter(k=>k.startsWith(prefix)).map(k=>JSON.parse(localStorage.getItem(k)));if(drafts.length)bayonDownload('BAYON_PENDING_GRADES.json',JSON.stringify(drafts,null,2),'application/json');}else if(state.user&&(cloudDirty||cloudBlocked))cloudExportDraft();};el.textContent=msg;el.dataset.syncTone=fatal?'error':/saving|pending|retrying/i.test(msg)?'pending':'ok';
 }
 function cloudStop(message){cloudBlocked=true;cloudDirty=true;cloudPersist();cloudBanner(message,true);alert(message+'\nPending changes retained. Click the status banner to export the recovery draft.');}
-let cloudRetryAt=0, cloudRenderDeferred=false;
+const CLOUD_POLL_MS=4000, CLOUD_READ_TIMEOUT_MS=12000;
+let cloudRetryAt=0, cloudRenderDeferred=false, cloudRetryTimer=null, cloudRetryCount=0, cloudRefreshFlight=null, cloudKickTimer=null;
+// Retry failed saves promptly without waiting for the next periodic read.
+function cloudCancelRetry(){if(cloudRetryTimer!==null)clearTimeout(cloudRetryTimer);cloudRetryTimer=null;}
+function cloudResetRetry(){cloudCancelRetry();cloudRetryAt=0;cloudRetryCount=0;}
+function cloudScheduleRetry(){
+ cloudCancelRetry();
+ if(!state.user||state.user.role==='teacher'||cloudBlocked||!cloudDirty||logoutInProgress)return;
+ const owner=state.user;
+ cloudRetryTimer=setTimeout(()=>{cloudRetryTimer=null;if(state.user===owner&&!logoutInProgress)void cloudFlush();},Math.max(50,cloudRetryAt-Date.now()+25));
+}
+function cloudStartPolling(){
+ if(cloudSyncTimer)clearInterval(cloudSyncTimer);
+ cloudSyncTimer=setInterval(cloudPoll,CLOUD_POLL_MS);
+}
+function cloudStopPolling(){
+ if(cloudSyncTimer)clearInterval(cloudSyncTimer);
+ cloudSyncTimer=null;cloudRefreshFlight=null;
+ if(cloudKickTimer!==null)clearTimeout(cloudKickTimer);cloudKickTimer=null;
+ cloudCancelRetry();
+}
+function cloudKick(){
+ if(!state.user||state.user.role==='teacher'||logoutInProgress)return;
+ if(cloudKickTimer!==null)clearTimeout(cloudKickTimer);
+ cloudKickTimer=setTimeout(()=>{cloudKickTimer=null;void cloudPoll();},150);
+}
 function cloudEditing(){return document.getElementById('overlay')?.classList.contains('show')||!!document.activeElement?.closest('input,textarea,select,[contenteditable=true]');}
 function cloudRenderSafe(){if(cloudEditing()){cloudRenderDeferred=true;return;}cloudRenderDeferred=false;renderApp();}
 // Three-way merge: only independent changes are combined. Ambiguous edits stop safely.
@@ -862,8 +887,10 @@ function cloudMerge(base,local,remote,path='data'){
  }
  throw Error('Concurrent edit at '+path);
 }
-async function cloudRead(){
- const {data,error}=await sb.from('bayon_data').select('data,version').eq('id','main').single();
+async function cloudRead(signal){
+ let query=sb.from('bayon_data').select('data,version').eq('id','main');
+ if(signal)query=query.abortSignal(signal);
+ const {data,error}=await query.single();
  if(error)throw error;
  if(!data.data || !Array.isArray(data.data.students) || !Array.isArray(data.data.courses))throw Error('Cloud CRM data is missing. Your existing Chrome data is untouched.');
  return data;
@@ -887,10 +914,28 @@ async function cloudEnter(authenticatedUser,step=(_,run)=>run()){
  if(!Array.isArray(DATA.materialPayments))DATA.materialPayments=[];
  if(!Array.isArray(DATA.referralLedger))DATA.referralLedger=[];
  cloudSavedSnapshot=JSON.stringify(safeCloudData());
- ceoTeaching=false;state.user=who;state.page='dashboard';cloudBlocked=false;cloudDirty=false;cloudRetryAt=0;cloudRenderDeferred=false;
+ ceoTeaching=false;state.user=who;state.page='dashboard';cloudBlocked=false;cloudDirty=false;cloudResetRetry();cloudRenderDeferred=false;
  cloudRestore();await step('Open CEO dashboard',async()=>{await new Promise(r=>setTimeout(r,50));showApp();},0);if(!cloudBlocked)cloudBanner(cloudDirty?'☁ Pending recovery':'☁ Bayon Cloud connected');
- if(cloudSyncTimer)clearInterval(cloudSyncTimer);
- cloudSyncTimer=setInterval(cloudPoll,12000);if(cloudDirty&&!cloudBlocked)void cloudFlush();
+ cloudStartPolling();if(cloudDirty&&!cloudBlocked)void cloudFlush();
+}
+// Poll only the small version field; download the full CRM row only after a change.
+// A single refresh may be in flight; stale responses never overwrite a newer save.
+async function cloudReadVersion(signal){
+ const {data,error}=await sb.from('bayon_data').select('version').eq('id','main').abortSignal(signal).single();
+ if(error)throw error;
+ if(data?.version==null)throw Error('Cloud version unavailable');
+ return data.version;
+}
+async function cloudReadLimited(run){
+ const controller=new AbortController();let timer;
+ try{
+  return await Promise.race([Promise.resolve().then(()=>run(controller.signal)),new Promise((_,reject)=>{
+   timer=setTimeout(()=>{controller.abort();reject(Error('Cloud refresh timed out'));},CLOUD_READ_TIMEOUT_MS);
+  })]);
+ }finally{clearTimeout(timer);}
+}
+function cloudCanApply(flight){
+ return cloudRefreshFlight===flight&&state.user===flight.user&&cloudVersion===flight.version&&!logoutInProgress&&!cloudPending&&!cloudDirty&&!cloudBlocked&&!cloudEditing();
 }
 async function manualCloudRefresh(){
  if(state.user?.role==='teacher'){await teacherRefresh();return;}
@@ -898,46 +943,39 @@ async function manualCloudRefresh(){
  if(cloudPending||cloudDirty||cloudBlocked||cloudEditing()){
   toast(state.uiLang==='ru'?'Сначала дождитесь сохранения изменений':'Аввал нигоҳдории тағйиротро интизор шавед','err');return;
  }
- const button=document.getElementById('safeRefreshBtn');
- if(button)button.disabled=true;
- try{
-  const refreshingUser=state.user,refreshVersion=cloudVersion;
-  const row=await cloudRead();
-  if(state.user!==refreshingUser||cloudVersion!==refreshVersion||logoutInProgress||cloudPending||cloudDirty||cloudBlocked||cloudEditing())return;
-  if(row.version!==cloudVersion){
-   const who=state.user, page=state.page, opened=state.openStudent;
-   DATA={...row.data,admins:[who]};cloudVersion=row.version;
-   cloudSavedSnapshot=JSON.stringify(safeCloudData());
-   state.page=page;state.openStudent=opened;
-   renderApp();
-  }
-  cloudBanner('☁ Updated from Supabase');
- }catch(e){cloudBanner('Cloud refresh failed: '+e.message,true);}
- finally{const btn=document.getElementById('safeRefreshBtn');if(btn)btn.disabled=false;}
+ const btn=document.getElementById('safeRefreshBtn');if(btn)btn.disabled=true;
+ try{await cloudPoll(true);}finally{if(btn)btn.disabled=false;}
 }
-async function cloudPoll(){
- if(!state.user||logoutInProgress||cloudPending||cloudBlocked)return;
+async function cloudPoll(manual=false){
+ if(!state.user||state.user.role==='teacher'||logoutInProgress||cloudPending||cloudBlocked)return;
  if(cloudDirty){if(Date.now()>=cloudRetryAt)void cloudFlush();return;}
- if(cloudEditing())return;
+ if(cloudEditing()||cloudRefreshFlight)return;
+ if(!manual&&document.visibilityState==='hidden')return;
  if(cloudRenderDeferred)cloudRenderSafe();
- const pollingUser=state.user,version=cloudVersion;
+ const flight={user:state.user,version:cloudVersion};
+ cloudRefreshFlight=flight;
  try{
-  const row=await cloudRead();
-  if(state.user!==pollingUser||logoutInProgress||cloudVersion!==version||row.version===cloudVersion||cloudPending||cloudDirty||cloudBlocked||cloudEditing())return;
+  const version=await cloudReadLimited(cloudReadVersion);
+  if(!cloudCanApply(flight))return;
+  if(version===flight.version){if(manual)cloudBanner('☁ Up to date');return;}
+  const row=await cloudReadLimited(cloudRead);
+  if(!cloudCanApply(flight)||row.version===flight.version)return;
   DATA={...row.data,admins:[state.user]};cloudVersion=row.version;
   cloudSavedSnapshot=JSON.stringify(safeCloudData());
   cloudRenderSafe();cloudBanner('☁ Updated from Supabase');
- }catch(e){cloudBanner('Cloud refresh failed: '+e.message,true)}
+ }catch(e){
+  if(cloudCanApply(flight))cloudBanner('Cloud refresh failed: '+e.message,true);
+ }finally{if(cloudRefreshFlight===flight)cloudRefreshFlight=null;}
 }
 async function cloudFlush(){
- if(cloudPending||cloudBlocked||!state.user||Date.now()<cloudRetryAt)return;
- cloudPending=true;
+ if(cloudPending||cloudBlocked||!state.user||state.user.role==='teacher'||logoutInProgress||Date.now()<cloudRetryAt)return;
+ cloudCancelRetry();cloudPending=true;
  try{
   let conflicts=0;
   while(cloudDirty&&!cloudBlocked){
-   const snapshot=JSON.stringify(safeCloudData());
-   if(cloudEqual(JSON.parse(snapshot),JSON.parse(cloudSavedSnapshot))){cloudDirty=false;break;}
-   const {data,error}=await sb.from('bayon_data').update({data:JSON.parse(snapshot)}).eq('id','main').eq('version',cloudVersion).select('version').maybeSingle();
+   const snapshotData=safeCloudData(),snapshot=JSON.stringify(snapshotData);
+   if(snapshot===cloudSavedSnapshot||cloudEqual(snapshotData,JSON.parse(cloudSavedSnapshot))){cloudDirty=false;cloudResetRetry();cloudBanner('☁ Saved to Supabase');break;}
+   const {data,error}=await sb.from('bayon_data').update({data:snapshotData}).eq('id','main').eq('version',cloudVersion).select('version').maybeSingle();
    if(error)throw error;
    if(!data){
     if(++conflicts>5)throw Error('Database busy; retrying');
@@ -948,13 +986,17 @@ async function cloudFlush(){
     continue;
    }
    conflicts=0;cloudVersion=data.version;cloudSavedSnapshot=snapshot;
-   cloudDirty=!cloudEqual(safeCloudData(),JSON.parse(snapshot));cloudPersist();
-   cloudRetryAt=0;cloudBanner('☁ Saved to Supabase');
+   const current=safeCloudData();
+   cloudDirty=JSON.stringify(current)!==snapshot&&!cloudEqual(current,snapshotData);cloudPersist();
+   cloudResetRetry();cloudBanner(cloudDirty?'☁ Saving pending changes…':'☁ Saved to Supabase');
   }
- }catch(e){cloudDirty=true;cloudRetryAt=Date.now()+12000;cloudBanner('Save pending — retrying: '+e.message,true);}
- finally{cloudPending=false;cloudPersist();if(!cloudDirty&&!cloudBlocked&&cloudRenderDeferred)cloudRenderSafe();}
+ }catch(e){cloudDirty=true;const delay=Math.min(30000,2000*2**Math.min(cloudRetryCount++,4));cloudRetryAt=Date.now()+delay;cloudBanner('Save pending — retrying in '+Math.ceil(delay/1000)+'s: '+e.message,true);}
+ finally{cloudPending=false;cloudPersist();if(cloudDirty&&!cloudBlocked)cloudScheduleRetry();else cloudResetRetry();if(!cloudDirty&&!cloudBlocked&&cloudRenderDeferred)cloudRenderSafe();}
 }
-window.addEventListener('online',()=>{cloudRetryAt=0;if(cloudDirty&&!cloudBlocked)void cloudFlush();});
+window.addEventListener('online',()=>{if(!state.user||state.user.role==='teacher')return;cloudResetRetry();if(cloudDirty&&!cloudBlocked)void cloudFlush();else cloudKick();});
+window.addEventListener('focus',cloudKick);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='hidden')cloudKick();});
+document.addEventListener('focusout',()=>{if(state.user&&state.user.role!=='teacher'&&!logoutInProgress)cloudKick();});
 window.addEventListener('beforeunload',e=>{if(cloudPending||cloudDirty||cloudBlocked){e.preventDefault();e.returnValue='Unsaved cloud changes';}});
 
 const UI_LANG_KEY = 'bayon_ui_lang';
@@ -1479,7 +1521,7 @@ async function doLogin(){
  }catch(e){
   // No login step writes data to Supabase before the dashboard opens.
   // Do not sign out or delete recovery drafts on a login failure.
-  if(cloudSyncTimer){clearInterval(cloudSyncTimer);cloudSyncTimer=null;}
+  cloudStopPolling();cloudResetRetry();
   ceoTeaching=false;state.user=null;DATA=null;cloudVersion=null;
   cloudSavedSnapshot=null;cloudDirty=false;cloudBlocked=false;cloudPending=false;cloudRenderDeferred=false;
   const banner=document.getElementById('bayon-cloud-banner');if(banner)banner.remove();
@@ -1497,10 +1539,10 @@ async function doLogout(){
  if(logoutInProgress)return;
  if(cloudPending||cloudDirty||cloudBlocked){alert('Please wait for cloud saving to finish.');return;}
  toggleMobileSidebar(true);
- if(cloudSyncTimer)clearInterval(cloudSyncTimer);
+ cloudStopPolling();
  logoutInProgress=true;
  const loginButton=document.getElementById('btnLogin');loginButton.disabled=true;showLogin();
- try{const {error}=await sb.auth.signOut({scope:'local'});if(error)throw error;}catch(e){alert('Cloud logout: '+e.message);showApp();if(state.user&&state.user.role!=='teacher')cloudSyncTimer=setInterval(cloudPoll,12000);return;}finally{logoutInProgress=false;loginButton.disabled=false;}
+ try{const {error}=await sb.auth.signOut({scope:'local'});if(error)throw error;}catch(e){alert('Cloud logout: '+e.message);showApp();if(state.user&&state.user.role!=='teacher')cloudStartPolling();return;}finally{logoutInProgress=false;loginButton.disabled=false;}
  ceoTeaching=false;teacherList=[];teacherListReady=false;state.user=null;DATA=null;cloudVersion=null;
  document.getElementById('inPassword').value='';showLogin();
  const banner=document.getElementById('bayon-cloud-banner');if(banner)banner.remove();
